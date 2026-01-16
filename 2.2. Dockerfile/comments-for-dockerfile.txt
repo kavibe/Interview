@@ -1,0 +1,8 @@
+# 1. Собрать Docker образ
+docker build -t sheets-analyzer .
+
+# 2. Проверить, что образ создан
+docker images
+
+# 3. Запустить контейнер
+docker run sheets-analyzer

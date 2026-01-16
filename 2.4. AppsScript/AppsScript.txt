@@ -1,0 +1,628 @@
+/**
+ * Apps Script для автоматизации заявок из Telegram
+ * Структура таблицы:
+ * A: Номер заявки | B: Дата и время | C: Telegram ID | D: Имя 
+ * E: Контакт | F: Категория | G: Вопрос | H: Статус
+ */
+
+// Конфигурация
+const CONFIG = {
+  // Номера колонок (A=1, B=2, ...)
+  COLUMNS: {
+    NUM: 1,           // A: Номер заявки
+    DATE: 2,          // B: Дата и время
+    TELEGRAM_ID: 3,   // C: Telegram ID
+    NAME: 4,          // D: Имя
+    CONTACT: 5,       // E: Контакт
+    CATEGORY: 6,      // F: Категория
+    QUESTION: 7,      // G: Вопрос
+    STATUS: 8         // H: Статус 
+  },
+  
+  // Настройки статусов
+  STATUS_NEW: "🆕 Новая",
+  STATUS_IN_PROGRESS: "🔄 В работе",
+  STATUS_DONE: "✅ Выполнено",
+  STATUS_URGENT: "🚨 Срочно",
+  
+  // Критические категории для уведомлений
+  CRITICAL_CATEGORIES: ["Техподдержка", "Срочный вопрос", "Проблема с доступом"],
+  
+  // Email для уведомлений
+  NOTIFICATION_EMAIL: "support@yourcompany.com", 
+  
+
+  SHEET_NAME: "Лист1",
+  
+  // Триггер для автозаполнения номера заявки
+  AUTO_NUMBER: true
+};
+
+/**
+ * Главная функция обработки новых заявок
+ * Вызывается при изменении таблицы
+ */
+function processNewRequests(e) {
+  try {
+    // Получаем активный лист
+    const sheet = getActiveSheet();
+    
+    // Если это событие редактирования
+    if (e && e.range) {
+      handleEditTrigger(e, sheet);
+    } else {
+      // Если вызов вручную - проверяем все строки
+      handleManualCheck(sheet);
+    }
+    
+  } catch (error) {
+    console.error("Ошибка в processNewRequests:", error);
+    showError(error);
+  }
+}
+
+/**
+ * Обработка триггера onEdit
+ */
+function handleEditTrigger(e, sheet) {
+  const range = e.range;
+  const row = range.getRow();
+  const column = range.getColumn();
+  
+  // Пропускаем заголовок
+  if (row === 1) return;
+  
+  // Если редактировали категорию (колонка F) или вопрос (колонка G)
+  if (column === CONFIG.COLUMNS.CATEGORY || column === CONFIG.COLUMNS.QUESTION) {
+    processRow(sheet, row);
+  }
+}
+
+/**
+ * Ручная проверка всех строк
+ */
+function handleManualCheck(sheet) {
+  const lastRow = sheet.getLastRow();
+  
+  // Если есть только заголовок или нет данных
+  if (lastRow <= 1) {
+    console.log("Нет данных для обработки");
+    return;
+  }
+  
+  let processedCount = 0;
+  let criticalCount = 0;
+  
+  // Проверяем все строки начиная со второй
+  for (let row = 2; row <= lastRow; row++) {
+    const result = processRow(sheet, row);
+    if (result) {
+      processedCount++;
+      if (result.isCritical) criticalCount++;
+    }
+  }
+  
+  // Показываем результат
+  if (processedCount > 0) {
+    const message = `✅ Обработано ${processedCount} заявок\n🚨 Критических: ${criticalCount}`;
+    showToast(message, "Автоматизация заявок", 5);
+  }
+}
+
+/**
+ * Обработка одной строки
+ */
+function processRow(sheet, row) {
+  try {
+    // Получаем значения из строки
+    const values = sheet.getRange(row, 1, 1, 8).getValues()[0];
+    
+    // Проверяем статус (колонка H)
+    const currentStatus = values[CONFIG.COLUMNS.STATUS - 1];
+    
+    // Если статус уже проставлен (не пустой) - пропускаем
+    if (currentStatus && currentStatus.toString().trim() !== "") {
+      return null;
+    }
+    
+    let changesMade = false;
+    let isCritical = false;
+    
+    // 1. Автоматически проставляем статус "Новая"
+    sheet.getRange(row, CONFIG.COLUMNS.STATUS).setValue(CONFIG.STATUS_NEW);
+    changesMade = true;
+    
+    // 2. Проверяем и обновляем дату если пустая
+    const currentDate = values[CONFIG.COLUMNS.DATE - 1];
+    if (!currentDate || currentDate.toString().trim() === "") {
+      const now = new Date();
+      const formattedDate = Utilities.formatDate(now, Session.getScriptTimeZone(), "dd.MM.yyyy HH:mm");
+      sheet.getRange(row, CONFIG.COLUMNS.DATE).setValue(formattedDate);
+    }
+    
+    // 3. Автоматическая нумерация если включена
+    if (CONFIG.AUTO_NUMBER) {
+      const currentNum = values[CONFIG.COLUMNS.NUM - 1];
+      if (!currentNum || currentNum.toString().trim() === "") {
+        sheet.getRange(row, CONFIG.COLUMNS.NUM).setValue(row - 1);
+      }
+    }
+    
+    // 4. Проверяем категорию на критические
+    const category = values[CONFIG.COLUMNS.CATEGORY - 1];
+    if (category && isCriticalCategory(category.toString())) {
+      isCritical = true;
+      
+      // Если категория критическая - меняем статус на срочный
+      sheet.getRange(row, CONFIG.COLUMNS.STATUS).setValue(CONFIG.STATUS_URGENT);
+      
+      // Подсветка строки
+      sheet.getRange(row, 1, 1, 8).setBackground("#FFEBEE");
+      
+      // Отправляем уведомление
+      sendTelegramNotification(sheet, row, values);
+    }
+    
+    return { changesMade, isCritical };
+    
+  } catch (error) {
+    console.error(`Ошибка обработки строки ${row}:`, error);
+    return null;
+  }
+}
+
+/**
+ * Проверка на критическую категорию
+ */
+function isCriticalCategory(category) {
+  if (!category) return false;
+  
+  const catLower = category.toLowerCase().trim();
+  
+  // Проверяем массив критических категорий
+  for (const criticalCat of CONFIG.CRITICAL_CATEGORIES) {
+    if (catLower.includes(criticalCat.toLowerCase())) {
+      return true;
+    }
+  }
+  
+  // Дополнительные проверки
+  const criticalKeywords = [
+    "техподдержка", "срочно", "не работает", "ошибка", 
+    "баг", "падение", "доступ", "заблокирован"
+  ];
+  
+  return criticalKeywords.some(keyword => catLower.includes(keyword));
+}
+
+/**
+ * Отправка уведомления о критической заявке
+ */
+function sendTelegramNotification(sheet, row, values) {
+  try {
+    // Формируем данные для уведомления
+    const requestData = {
+      row: row,
+      number: values[CONFIG.COLUMNS.NUM - 1] || row - 1,
+      date: values[CONFIG.COLUMNS.DATE - 1] || "не указана",
+      telegramId: values[CONFIG.COLUMNS.TELEGRAM_ID - 1] || "не указан",
+      name: values[CONFIG.COLUMNS.NAME - 1] || "не указано",
+      contact: values[CONFIG.COLUMNS.CONTACT - 1] || "не указан",
+      category: values[CONFIG.COLUMNS.CATEGORY - 1] || "не указана",
+      question: values[CONFIG.COLUMNS.QUESTION - 1] || "не указан"
+    };
+    
+    const subject = `🚨 НОВАЯ СРОЧНАЯ ЗАЯВКА: ${requestData.category}`;
+    
+    const htmlBody = `
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <style>
+        body { font-family: Arial, sans-serif; line-height: 1.6; }
+        .header { color: #d32f2f; font-size: 18px; font-weight: bold; padding: 10px 0; }
+        .info-block { background: #f5f5f5; padding: 15px; margin: 10px 0; border-radius: 5px; }
+        .field { margin: 8px 0; }
+        .label { font-weight: bold; color: #555; min-width: 120px; display: inline-block; }
+        .value { color: #333; }
+        .link { color: #1a73e8; text-decoration: none; font-weight: bold; }
+        .button { 
+            display: inline-block; 
+            background: #1a73e8; 
+            color: white; 
+            padding: 10px 20px; 
+            text-decoration: none; 
+            border-radius: 4px; 
+            margin: 10px 0;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">🚨 СРОЧНАЯ ЗАЯВКА ТЕХПОДДЕРЖКИ</div>
+    
+    <div class="info-block">
+        <div class="field">
+            <span class="label">Номер заявки:</span>
+            <span class="value">${requestData.number}</span>
+        </div>
+        <div class="field">
+            <span class="label">Дата:</span>
+            <span class="value">${requestData.date}</span>
+        </div>
+        <div class="field">
+            <span class="label">Telegram ID:</span>
+            <span class="value">${requestData.telegramId}</span>
+        </div>
+        <div class="field">
+            <span class="label">Имя:</span>
+            <span class="value">${requestData.name}</span>
+        </div>
+        <div class="field">
+            <span class="label">Контакт:</span>
+            <span class="value">${requestData.contact}</span>
+        </div>
+        <div class="field">
+            <span class="label">Категория:</span>
+            <span class="value"><strong>${requestData.category}</strong></span>
+        </div>
+        <div class="field">
+            <span class="label">Вопрос:</span>
+            <span class="value">${requestData.question}</span>
+        </div>
+    </div>
+    
+    <p>
+        <a href="${getSheetUrl()}" class="link">📋 Открыть таблицу с заявками</a>
+    </p>
+    
+    <p>
+        <a href="${getRowUrl(sheet, row)}" class="button">📝 Перейти к заявке ${requestData.number}</a>
+    </p>
+    
+    <hr>
+    <p><small>Это автоматическое уведомление от системы обработки заявок Telegram.</small></p>
+</body>
+</html>`;
+    
+    // Отправляем email
+    MailApp.sendEmail({
+      to: CONFIG.NOTIFICATION_EMAIL,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+    
+    console.log(`Уведомление отправлено для строки ${row}`);
+    
+  } catch (error) {
+    console.error("Ошибка отправки уведомления:", error);
+  }
+}
+
+/**
+ * Функция для ручного обновления статуса
+ */
+function updateStatusManually() {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = getActiveSheet();
+  const selection = sheet.getActiveCell();
+  const row = selection.getRow();
+  
+  if (row === 1) {
+    ui.alert("Ошибка", "Выберите строку с заявкой, а не заголовок", ui.ButtonSet.OK);
+    return;
+  }
+  
+  const response = ui.prompt(
+    'Обновление статуса заявки',
+    'Выберите новый статус:',
+    ui.ButtonSet.OK_CANCEL
+  );
+  
+  if (response.getSelectedButton() === ui.Button.OK) {
+    const newStatus = response.getResponseText();
+    sheet.getRange(row, CONFIG.COLUMNS.STATUS).setValue(newStatus);
+    
+    // Добавляем время обновления
+    const now = new Date();
+    const timeStamp = Utilities.formatDate(now, Session.getScriptTimeZone(), "HH:mm");
+    sheet.getRange(row, CONFIG.COLUMNS.DATE).setValue(sheet.getRange(row, CONFIG.COLUMNS.DATE).getValue() + " (обновлено: " + timeStamp + ")");
+    
+    ui.alert("Успех", `Статус заявки обновлен на: ${newStatus}`, ui.ButtonSet.OK);
+  }
+}
+
+/**
+ * Создание меню в Google Таблице
+ */
+function createCustomMenu() {
+  const ui = SpreadsheetApp.getUi();
+  
+  ui.createMenu('🤖 Telegram Заявки')
+    .addItem('🔍 Проверить новые заявки', 'checkAllRequests')
+    .addItem('✏️ Обновить статус выбранной', 'updateStatusManually')
+    .addSeparator()
+    .addItem('📊 Статистика заявок', 'showStatistics')
+    .addItem('📨 Тест уведомления', 'testNotification')
+    .addSeparator()
+    .addItem('⚙️ Настройка триггера', 'setupAutoTrigger')
+    .addItem('ℹ️ О скрипте', 'showAbout')
+    .addToUi();
+}
+
+/**
+ * Проверка всех заявок (ручной запуск)
+ */
+function checkAllRequests() {
+  processNewRequests();
+}
+
+/**
+ * Показать статистику
+ */
+function showStatistics() {
+  const sheet = getActiveSheet();
+  const lastRow = sheet.getLastRow();
+  
+  if (lastRow <= 1) {
+    showToast("Нет данных для статистики", "Статистика", 3);
+    return;
+  }
+  
+  const data = sheet.getRange(2, 1, lastRow - 1, 8).getValues();
+  
+  let stats = {
+    total: 0,
+    new: 0,
+    inProgress: 0,
+    done: 0,
+    urgent: 0,
+    byCategory: {}
+  };
+  
+  data.forEach(row => {
+    stats.total++;
+    const status = row[CONFIG.COLUMNS.STATUS - 1] || "";
+    const category = row[CONFIG.COLUMNS.CATEGORY - 1] || "Без категории";
+    
+    // Подсчет по статусам
+    if (status.includes("Новая")) stats.new++;
+    if (status.includes("В работе")) stats.inProgress++;
+    if (status.includes("Выполнено")) stats.done++;
+    if (status.includes("Срочно")) stats.urgent++;
+    
+    // Подсчет по категориям
+    stats.byCategory[category] = (stats.byCategory[category] || 0) + 1;
+  });
+  
+  const ui = SpreadsheetApp.getUi();
+  
+  let message = `📊 СТАТИСТИКА ЗАЯВОК\n\n`;
+  message += `Всего заявок: ${stats.total}\n`;
+  message += `🆕 Новые: ${stats.new}\n`;
+  message += `🔄 В работе: ${stats.inProgress}\n`;
+  message += `✅ Выполнено: ${stats.done}\n`;
+  message += `🚨 Срочные: ${stats.urgent}\n\n`;
+  
+  message += `📈 ПО КАТЕГОРИЯМ:\n`;
+  for (const [category, count] of Object.entries(stats.byCategory)) {
+    const percentage = ((count / stats.total) * 100).toFixed(1);
+    message += `• ${category}: ${count} (${percentage}%)\n`;
+  }
+  
+  ui.alert("Статистика заявок", message, ui.ButtonSet.OK);
+}
+
+/**
+ * Тест уведомления
+ */
+function testNotification() {
+  const ui = SpreadsheetApp.getUi();
+  
+  const response = ui.prompt(
+    'Тест уведомления',
+    'Введите email для теста:',
+    ui.ButtonSet.OK_CANCEL
+  );
+  
+  if (response.getSelectedButton() === ui.Button.OK) {
+    const testEmail = response.getResponseText();
+    
+    MailApp.sendEmail({
+      to: testEmail,
+      subject: "✅ ТЕСТ: Уведомление от системы заявок Telegram",
+      body: "Это тестовое уведомление. Система работает корректно!"
+    });
+    
+    ui.alert("Успех", `Тестовое уведомление отправлено на ${testEmail}`, ui.ButtonSet.OK);
+  }
+}
+
+/**
+ * Настройка автоматического триггера
+ */
+function setupAutoTrigger() {
+  const ui = SpreadsheetApp.getUi();
+  
+  // Удаляем старые триггеры
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(trigger => {
+    if (trigger.getHandlerFunction() === 'processNewRequests') {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+  
+  // Создаем новый триггер
+  ScriptApp.newTrigger('processNewRequests')
+    .forSpreadsheet(SpreadsheetApp.getActiveSpreadsheet())
+    .onChange()
+    .create();
+  
+  ui.alert(
+    'Триггер установлен',
+    '✅ Функция будет автоматически запускаться при изменении таблицы.\n\n' +
+    'Триггер реагирует на:\n' +
+    '• Добавление новых строк\n' +
+    '• Изменение категории или вопроса\n' +
+    '• Любые правки в таблице',
+    ui.ButtonSet.OK
+  );
+}
+
+/**
+ * Информация о скрипте
+ */
+function showAbout() {
+  const ui = SpreadsheetApp.getUi();
+  
+  const message = `
+🤖 ТЕЛЕГРАМ БОТ - АВТОМАТИЗАЦИЯ ЗАЯВОК
+
+Версия: 1.0
+Автор: Система автоматизации
+
+ФУНКЦИОНАЛ:
+• Автоматический статус "Новая" для новых заявок
+• Автозаполнение даты и времени
+• Уведомления на email для срочных заявок
+• Статистика и аналитика
+• Ручное управление статусами
+
+СТРУКТУРА ТАБЛИЦЫ:
+A: Номер заявки
+B: Дата и время
+C: Telegram ID
+D: Имя
+E: Контакт
+F: Категория
+G: Вопрос
+H: Статус (автозаполнение)
+
+Настройте email в CONFIG.NOTIFICATION_EMAIL
+`;
+  
+  ui.alert("О скрипте", message, ui.ButtonSet.OK);
+}
+
+/**
+ * Инициализация при открытии таблицы
+ */
+function onOpen() {
+  createCustomMenu();
+  
+  // Проверяем наличие столбца "Статус"
+  const sheet = getActiveSheet();
+  const headers = sheet.getRange(1, 1, 1, 8).getValues()[0];
+  
+  if (!headers[CONFIG.COLUMNS.STATUS - 1] || headers[CONFIG.COLUMNS.STATUS - 1] !== "Статус") {
+    // Добавляем заголовок для статуса
+    sheet.getRange(1, CONFIG.COLUMNS.STATUS).setValue("Статус");
+    sheet.getRange(1, CONFIG.COLUMNS.STATUS).setFontWeight("bold");
+    
+    showToast("Добавлен столбец 'Статус'", "Инициализация", 3);
+  }
+}
+
+// ===== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =====
+
+function getActiveSheet() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  return spreadsheet.getSheetByName(CONFIG.SHEET_NAME) || spreadsheet.getActiveSheet();
+}
+
+function getSheetUrl() {
+  return SpreadsheetApp.getActiveSpreadsheet().getUrl();
+}
+
+function getRowUrl(sheet, row) {
+  const sheetId = sheet.getSheetId();
+  return `${getSheetUrl()}#gid=${sheetId}&range=A${row}`;
+}
+
+function showToast(message, title, timeoutSeconds = 5) {
+  SpreadsheetApp.getActiveSpreadsheet().toast(message, title, timeoutSeconds);
+}
+
+function showError(error) {
+  const ui = SpreadsheetApp.getUi();
+  ui.alert(
+    '❌ Ошибка выполнения',
+    `Сообщение: ${error.message}\n\nСтек: ${error.stack}`,
+    ui.ButtonSet.OK
+  );
+}
+
+/**
+ * Функция для первоначальной настройки таблицы
+ */
+function initializeTable() {
+  const sheet = getActiveSheet();
+  
+  // Устанавливаем заголовки если их нет
+  const headers = [
+    "Номер заявки", "Дата и время", "Telegram ID", "Имя", 
+    "Контакт", "Категория", "Вопрос", "Статус"
+  ];
+  
+  sheet.getRange(1, 1, 1, 8).setValues([headers]);
+  
+  // Форматируем заголовки
+  const headerRange = sheet.getRange(1, 1, 1, 8);
+  headerRange.setFontWeight("bold");
+  headerRange.setBackground("#f0f0f0");
+  headerRange.setBorder(true, true, true, true, true, true);
+  
+  // Настраиваем ширину колонок
+  sheet.setColumnWidth(1, 100);  // Номер
+  sheet.setColumnWidth(2, 150);  // Дата
+  sheet.setColumnWidth(3, 120);  // Telegram ID
+  sheet.setColumnWidth(4, 120);  // Имя
+  sheet.setColumnWidth(5, 150);  // Контакт
+  sheet.setColumnWidth(6, 150);  // Категория
+  sheet.setColumnWidth(7, 300);  // Вопрос
+  sheet.setColumnWidth(8, 120);  // Статус
+  
+  showToast("Таблица инициализирована", "Настройка", 5);
+}
+
+/**
+ * Экспорт данных для отчета
+ */
+function exportToCSV() {
+  const ui = SpreadsheetApp.getUi();
+  
+  const response = ui.prompt(
+    'Экспорт данных',
+    'Введите email для отправки отчета:',
+    ui.ButtonSet.OK_CANCEL
+  );
+  
+  if (response.getSelectedButton() === ui.Button.OK) {
+    const email = response.getResponseText();
+    const sheet = getActiveSheet();
+    const data = sheet.getDataRange().getValues();
+    
+    // Конвертируем в CSV
+    let csvContent = "";
+    data.forEach(row => {
+      csvContent += row.map(cell => {
+        // Экранируем кавычки и запятые
+        const cellStr = String(cell).replace(/"/g, '""');
+        return `"${cellStr}"`;
+      }).join(",") + "\n";
+    });
+    
+    // Создаем CSV файл
+    const blob = Utilities.newBlob(csvContent, "text/csv", "telegram_requests.csv");
+    
+    // Отправляем email с вложением
+    MailApp.sendEmail({
+      to: email,
+      subject: "📊 Экспорт заявок Telegram",
+      body: "Во вложении CSV файл с данными заявок.",
+      attachments: [blob]
+    });
+    
+    ui.alert("Успех", `Отчет отправлен на ${email}`, ui.ButtonSet.OK);
+  }
+}
